@@ -27,7 +27,7 @@ jobs:
               namespace = "com.example.castshare"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.example.castshare"; minSdk = 29; targetSdk = 34; versionCode = 4; versionName = "4.0"
+                  applicationId = "com.example.castshare"; minSdk = 29; targetSdk = 34; versionCode = 5; versionName = "5.0"
                   ndk { abiFilters += listOf("arm64-v8a") }
               }
               compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -40,6 +40,7 @@ jobs:
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.mediarouter:mediarouter:1.7.0")
               implementation("com.google.android.gms:play-services-cast-framework:21.5.0")
+              implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
           }
           EOF_0
 
@@ -75,6 +76,7 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <activity android:name=".QrLinkActivity" android:exported="false"/>
                   <activity android:name=".ViewerActivity" android:exported="false"
                       android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
                       android:configChanges="orientation|screenSize|keyboardHidden"/>
@@ -99,16 +101,13 @@ jobs:
           package com.example.castshare
 
           import android.content.Context
-          import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
-          import android.graphics.drawable.LayerDrawable
           import android.view.Gravity
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.TextView
 
-          /** iOS-inspired dark glass design system */
           object UiKit {
               const val BG_OLED = 0xFF000000.toInt()
               const val CARD_GLASS = 0xFF1C1C1E.toInt()
@@ -152,8 +151,7 @@ jobs:
                       this.text = text
                       textSize = size
                       setTextColor(color)
-                      if (bold) setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
-                      else setTypeface(Typeface.create("sans-serif", Typeface.NORMAL))
+                      typeface = Typeface.create(if (bold) "sans-serif-medium" else "sans-serif", if (bold) Typeface.BOLD else Typeface.NORMAL)
                   }
               }
 
@@ -205,179 +203,921 @@ jobs:
           }
           EOF_2
 
-          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Direct.kt')
-          cat > 'app/src/main/java/com/example/castshare/Direct.kt' <<'EOF_3'
+          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Chunks.kt')
+          cat > 'app/src/main/java/com/example/castshare/Chunks.kt' <<'EOF_3'
           package com.example.castshare
 
-          import android.content.*
-          import android.net.wifi.WpsInfo
-          import android.net.wifi.p2p.*
-          import android.os.Build
-          import android.os.Handler
-          import android.os.Looper
+          import android.app.Notification
+          import android.app.NotificationManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.provider.MediaStore
+          import java.io.DataInputStream
+          import java.io.DataOutputStream
           import java.io.File
-          import java.net.Inet4Address
-          import java.net.NetworkInterface
+          import java.io.FileInputStream
+          import java.io.RandomAccessFile
+          import java.nio.ByteBuffer
+          import java.util.BitSet
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.zip.CRC32
 
-          /** Wi-Fi Direct manager supporting bidirectional IP resolution (both Group Owner and Client). */
-          class Direct(
-              private val ctx: Context,
-              private val onPeers: (List<WifiP2pDevice>) -> Unit,
-              private val onLink: (String) -> Unit,
-              private val onState: (String) -> Unit = {}
-          ) {
-              private val wp = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-              private val ch = wp.initialize(ctx, Looper.getMainLooper(), null)
-              private val ui = Handler(Looper.getMainLooper())
-              @Volatile private var started = false
+          /** Single-file atomic receiver with automatic partial-file purge on abort/expiry. */
+          object Chunks {
+              private const val STALE_MS = 15 * 60 * 1000L
 
-              private val rx = object : BroadcastReceiver() {
-                  override fun onReceive(c: Context, i: Intent) {
-                      try {
-                          when (i.action) {
-                              WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
-                                  wp.requestPeers(ch) { peers ->
-                                      onPeers(peers.deviceList.toList())
-                                  }
-                              }
-                              WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                                  wp.requestConnectionInfo(ch) { ci ->
-                                      if (!ci.groupFormed) return@requestConnectionInfo
-                                      if (!ci.isGroupOwner) {
-                                          val goIp = ci.groupOwnerAddress?.hostAddress
-                                          if (!goIp.isNullOrEmpty()) onLink(goIp)
-                                      } else {
-                                          onState("Group formed. Resolving peer IP...")
-                                          resolveClientIp(0)
-                                      }
-                                  }
-                              }
-                              WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                                  val state = i.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                                  if (state != WifiP2pManager.WIFI_P2P_STATE_ENABLED) {
-                                      onState("Turn on Wi-Fi to use Fast Link.")
-                                  }
-                              }
+              class St(val id: String, val name: String, val size: Long, val chunk: Int, dir: File) {
+                  val n = ((size + chunk - 1) / chunk).toInt()
+                  val bits = BitSet(n)
+                  val part = File(dir, "$id.part")
+                  val meta = File(dir, "$id.meta")
+                  val raf = RandomAccessFile(part, "rw")
+                  @Volatile var lastTouch = System.currentTimeMillis()
+                  @Volatile var committed = false
+                  private var since = 0
+
+                  init {
+                      if (meta.exists()) try { bits.or(BitSet.valueOf(meta.readBytes())) } catch (_: Exception) {}
+                      val have = raf.length()
+                      var i = bits.nextSetBit(0)
+                      while (i >= 0) {
+                          if (minOf(size, (i + 1).toLong() * chunk) > have) bits.clear(i)
+                          i = bits.nextSetBit(i + 1)
+                      }
+                      if (have != size) raf.setLength(size)
+                  }
+
+                  @Synchronized fun mark(i: Int) {
+                      lastTouch = System.currentTimeMillis()
+                      bits.set(i)
+                      since++
+                      if (since >= 16) { since = 0; save() }
+                  }
+
+                  @Synchronized fun save() {
+                      try { raf.channel.force(false); meta.writeBytes(bits.toByteArray()) } catch (_: Exception) {}
+                  }
+
+                  @Synchronized fun complete(): Boolean = bits.cardinality() == n
+
+                  @Synchronized fun snapshot(): ByteArray {
+                      lastTouch = System.currentTimeMillis()
+                      val b = ByteArray((n + 7) / 8)
+                      val x = bits.toByteArray()
+                      System.arraycopy(x, 0, b, 0, minOf(x.size, b.size))
+                      return b
+                  }
+
+                  @Synchronized fun destroyFiles() {
+                      try { raf.close() } catch (_: Exception) {}
+                      try { if (part.exists()) part.delete() } catch (_: Exception) {}
+                      try { if (meta.exists()) meta.delete() } catch (_: Exception) {}
+                  }
+              }
+
+              private val map = ConcurrentHashMap<String, St>()
+              private val completedIds = ConcurrentHashMap.newKeySet<String>()
+
+              private fun dir(ctx: Context): File {
+                  val d = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "incoming")
+                  d.mkdirs()
+                  return d
+              }
+
+              /** Purges any abandoned partial transfers so disk storage never accumulates clutter. */
+              fun purgeStale(ctx: Context) {
+                  val now = System.currentTimeMillis()
+                  val it = map.entries.iterator()
+                  while (it.hasNext()) {
+                      val e = it.next()
+                      if (now - e.value.lastTouch > STALE_MS) {
+                          e.value.destroyFiles()
+                          it.remove()
+                      }
+                  }
+                  val d = dir(ctx)
+                  d.listFiles()?.forEach { f ->
+                      if ((f.name.endsWith(".part") || f.name.endsWith(".meta")) && now - f.lastModified() > STALE_MS) {
+                          val id = f.name.substringBeforeLast('.')
+                          if (!map.containsKey(id)) {
+                              try { f.delete() } catch (_: Exception) {}
                           }
-                      } catch (_: SecurityException) {
-                          onState("Location / Nearby Devices permission required.")
                       }
                   }
               }
 
-              private fun resolveClientIp(attempt: Int) {
-                  if (attempt > 15) {
-                      onState("Peer joined P2P group; tap Scan to refresh IP.")
-                      return
-                  }
-                  Thread {
-                      val ip = findP2pClientFromArp()
-                      if (ip != null) {
-                          ui.post { onLink(ip) }
-                      } else {
-                          ui.postDelayed({ resolveClientIp(attempt + 1) }, 600)
+              fun handle(type: Char, inp: DataInputStream, out: DataOutputStream, ctx: Context) {
+                  purgeStale(ctx)
+                  when (type) {
+                      'Q' -> {
+                          val id = inp.readUTF(); val name = inp.readUTF(); val size = inp.readLong(); val chunk = inp.readInt()
+                          if (completedIds.contains(id)) {
+                              val n = ((size + chunk - 1) / chunk).toInt()
+                              val full = ByteArray((n + 7) / 8) { 0xFF.toByte() }
+                              out.writeInt(n); out.write(full); out.flush()
+                              return
+                          }
+                          val s = map.getOrPut(id) { St(id, name, size, chunk, dir(ctx)) }
+                          out.writeInt(s.n); out.write(s.snapshot()); out.flush()
                       }
-                  }.start()
+                      'D' -> {
+                          val s = map[inp.readUTF()] ?: return
+                          while (true) {
+                              val idx = inp.readInt()
+                              if (idx < 0) return
+                              val len = inp.readInt(); val crc = inp.readInt()
+                              val d = ByteArray(len)
+                              inp.readFully(d)
+                              val c = CRC32(); c.update(d)
+                              var ok = idx < s.n && len.toLong() == minOf(s.chunk.toLong(), s.size - idx.toLong() * s.chunk) && c.value.toInt() == crc
+                              if (ok) {
+                                  try { s.raf.channel.write(ByteBuffer.wrap(d), idx.toLong() * s.chunk); s.mark(idx) } catch (_: Exception) { ok = false }
+                              }
+                              out.writeByte(if (ok) 1 else 0); out.flush()
+                          }
+                      }
+                      'E' -> {
+                          val id = inp.readUTF()
+                          if (completedIds.contains(id)) {
+                              out.writeByte(1); out.flush(); return
+                          }
+                          val s = map[id]
+                          if (s != null && s.complete()) {
+                              synchronized(s) {
+                                  if (!s.committed) {
+                                      s.committed = true
+                                      completedIds.add(id)
+                                      finish(s, ctx)
+                                  }
+                              }
+                              map.remove(id)
+                              out.writeByte(1)
+                          } else {
+                              out.writeByte(0)
+                          }
+                          out.flush()
+                      }
+                      'X' -> {
+                          // Explicit abort from sender: immediately delete partial temp files
+                          val id = inp.readUTF()
+                          map.remove(id)?.destroyFiles()
+                          val d = dir(ctx)
+                          File(d, "$id.part").delete()
+                          File(d, "$id.meta").delete()
+                          out.writeByte(1); out.flush()
+                      }
+                  }
               }
 
-              private fun findP2pClientFromArp(): String? {
+              private fun finish(s: St, ctx: Context) {
+                  s.save()
+                  val cleanName = s.name.replace(Regex("[/\\\\]"), "_")
+                  // Remove any prior incomplete duplicate with exact same name in Download/CastShare
                   try {
-                      val arp = File("/proc/net/arp")
-                      if (arp.exists()) {
-                          for (line in arp.readLines().drop(1)) {
-                              val cols = line.trim().split(Regex("\\s+"))
-                              if (cols.size >= 6) {
-                                  val ip = cols[0]
-                                  val flags = cols[2]
-                                  val iface = cols[5]
-                                  if (flags != "0x0" && (iface.startsWith("p2p") || ip.startsWith("192.168.49.")) && !ip.endsWith(".1")) {
-                                      return ip
-                                  }
-                              }
-                          }
-                      }
+                      ctx.contentResolver.delete(
+                          MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                          "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
+                          arrayOf(cleanName, "Download/CastShare/")
+                      )
                   } catch (_: Exception) {}
-                  return null
-              }
 
-              fun start() {
-                  if (started) return
-                  started = true
-                  val f = IntentFilter().apply {
-                      addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
-                      addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
-                      addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+                  val v = ContentValues().apply {
+                      put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                      put(MediaStore.Downloads.RELATIVE_PATH, "Download/CastShare")
                   }
-                  if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(rx, f, Context.RECEIVER_EXPORTED)
-                  else ctx.registerReceiver(rx, f)
-              }
-
-              fun stop() {
-                  if (!started) return
-                  started = false
-                  try { ctx.unregisterReceiver(rx) } catch (_: Exception) {}
-              }
-
-              fun discover() {
-                  try {
-                      wp.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
-                          override fun onSuccess() { startDiscoveryInternal() }
-                          override fun onFailure(reason: Int) { startDiscoveryInternal() }
-                      })
-                  } catch (_: SecurityException) {
-                      onState("Missing Nearby Wi-Fi permission.")
-                  }
-              }
-
-              private fun startDiscoveryInternal() {
-                  try {
-                      wp.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                          override fun onSuccess() { onState("Searching via Wi-Fi Direct...") }
-                          override fun onFailure(code: Int) { onState("Wi-Fi Direct busy ($code). Ensure Wi-Fi is ON.") }
-                      })
-                  } catch (_: SecurityException) {}
-              }
-
-              fun host() {
-                  try {
-                      wp.requestGroupInfo(ch) { grp ->
-                          if (grp == null) {
-                              try { wp.createGroup(ch, null) } catch (_: SecurityException) {}
-                          }
+                  val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                  if (uri != null) {
+                      ctx.contentResolver.openOutputStream(uri)?.use { o ->
+                          FileInputStream(s.part).use { it.copyTo(o, 1 shl 20) }
                       }
-                  } catch (_: SecurityException) {}
-              }
-
-              fun stopHost() {
-                  try { wp.removeGroup(ch, null) } catch (_: SecurityException) {}
-              }
-
-              fun connect(d: WifiP2pDevice) {
-                  val c = WifiP2pConfig().apply {
-                      deviceAddress = d.deviceAddress
-                      wps.setup = WpsInfo.PBC
-                      groupOwnerIntent = 0
                   }
-                  try {
-                      wp.connect(ch, c, object : WifiP2pManager.ActionListener {
-                          override fun onSuccess() { onState("Inviting ${d.deviceName}...") }
-                          override fun onFailure(code: Int) { onState("Connect failed ($code). Try again.") }
-                      })
-                  } catch (_: SecurityException) {}
+                  s.destroyFiles()
+                  val nm = ctx.getSystemService(NotificationManager::class.java)
+                  nm.notify(s.id.hashCode(), Notification.Builder(ctx, "svc").setSmallIcon(android.R.drawable.stat_sys_download_done)
+                      .setContentTitle("Received").setContentText("$cleanName saved to Downloads/CastShare").build())
               }
           }
           EOF_3
 
+          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/TransferService.kt')
+          cat > 'app/src/main/java/com/example/castshare/TransferService.kt' <<'EOF_4'
+          package com.example.castshare
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.drawable.Icon
+          import android.net.ConnectivityManager
+          import android.net.Network
+          import android.net.Uri
+          import android.net.wifi.WifiManager
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.provider.OpenableColumns
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.*
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.nio.ByteBuffer
+          import java.security.MessageDigest
+          import java.util.concurrent.ConcurrentLinkedQueue
+          import java.util.concurrent.atomic.AtomicInteger
+          import java.util.concurrent.atomic.AtomicLong
+          import java.util.zip.CRC32
+
+          /** Quick Share-style background sender: auto-resumes across network drops, stops cleanly on completion, purges receiver clutter on cancel. */
+          class TransferService : Service() {
+              companion object {
+                  fun hasPending(ctx: Context): Boolean {
+                      val raw = ctx.getSharedPreferences("xfer", 0).getString("q", "[]") ?: "[]"
+                      return try { JSONArray(raw).length() > 0 } catch (_: Exception) { false }
+                  }
+              }
+
+              @Volatile private var active = false
+              @Volatile private var cancelled = false
+              @Volatile private var networkAvailable = true
+              private var curHost = ""
+              private var curId = ""
+              private var wifiLock: WifiManager.WifiLock? = null
+              private var wake: PowerManager.WakeLock? = null
+              private var netCb: ConnectivityManager.NetworkCallback? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              private fun prefs() = getSharedPreferences("xfer", 0)
+              @Synchronized private fun load(): JSONArray = try { JSONArray(prefs().getString("q", "[]")) } catch (_: Exception) { JSONArray() }
+              @Synchronized private fun store(a: JSONArray) { prefs().edit().putString("q", a.toString()).commit() }
+              @Synchronized private fun addUnique(o: JSONObject) {
+                  val a = load()
+                  val key = o.optString("id")
+                  for (i in 0 until a.length()) {
+                      if (a.getJSONObject(i).optString("id") == key) return
+                  }
+                  a.put(o)
+                  store(a)
+              }
+              @Synchronized private fun first(): JSONObject? = load().optJSONObject(0)
+              @Synchronized private fun dropFirst() {
+                  val a = load(); val b = JSONArray()
+                  for (n in 1 until a.length()) b.put(a.get(n))
+                  store(b)
+              }
+
+              private fun note(text: String, pct: Int): Notification {
+                  val stop = PendingIntent.getService(this, 6, Intent(this, TransferService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Cancel & Clean", stop).build()
+                  return Notification.Builder(this, "xfer").setSmallIcon(android.R.drawable.stat_sys_upload)
+                      .setContentTitle("CastShare transfer").setContentText(text).setOngoing(true)
+                      .setProgress(100, pct, false).addAction(act).build()
+              }
+
+              private fun nameOf(u: Uri): String {
+                  var n = "file"
+                  contentResolver.query(u, null, null, null, null)?.use { c ->
+                      if (c.moveToFirst()) {
+                          val a = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                          if (a >= 0) n = c.getString(a)
+                      }
+                  }
+                  return n
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i?.action == "STOP") {
+                      cancelled = true
+                      active = false
+                      val pending = load()
+                      store(JSONArray())
+                      Thread {
+                          for (idx in 0 until pending.length()) {
+                              val obj = pending.optJSONObject(idx) ?: continue
+                              sendAbortPacket(obj.optString("host"), obj.optString("id"))
+                          }
+                          if (curId.isNotEmpty()) sendAbortPacket(host(), curId)
+                      }.start()
+                      Xfer.text = "Cancelled — partial files deleted"
+                      Xfer.percent = 0
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  cancelled = false
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("xfer", "Transfers", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(6, note("Preparing transfer...", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+
+                  val host = i?.getStringExtra("host") ?: ""
+                  val uris = i?.getParcelableArrayListExtra<Uri>("uris")
+                  if (uris != null) {
+                      for (u in uris) {
+                          val name = nameOf(u)
+                          val size = try { contentResolver.openFileDescriptor(u, "r")?.use { it.statSize } ?: 0L } catch (_: Exception) { 0L }
+                          if (size > 0L) {
+                              val fid = fileId(u, name, size)
+                              addUnique(JSONObject().put("id", fid).put("uri", u.toString()).put("name", name).put("size", size).put("host", host))
+                          }
+                      }
+                  }
+                  if (load().length() == 0) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (!active) {
+                      active = true
+                      registerNetWatcher()
+                      Thread { runQueue() }.start()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun registerNetWatcher() {
+                  try {
+                      val cm = getSystemService(ConnectivityManager::class.java)
+                      val cb = object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(network: Network) { networkAvailable = true }
+                          override fun onLost(network: Network) { networkAvailable = false }
+                      }
+                      cm.registerDefaultNetworkCallback(cb)
+                      netCb = cb
+                  } catch (_: Exception) {}
+              }
+
+              private fun runQueue() {
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                  wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "castshare:xfer").apply { acquire() }
+                  wake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "castshare:xfer").apply {
+                      acquire(2 * 60 * 60 * 1000L)
+                  }
+                  try {
+                      while (active && !cancelled) {
+                          val item = first() ?: break
+                          curHost = item.optString("host")
+                          curId = item.optString("id")
+                          val ok = sendOne(item)
+                          if (cancelled || !active) break
+                          dropFirst()
+                          if (!ok) {
+                              sendAbortPacket(curHost, curId)
+                              Xfer.text = "Failed: " + item.optString("name")
+                          }
+                      }
+                      if (active && !cancelled && load().length() == 0) {
+                          Xfer.text = "Transfer complete"
+                          Xfer.percent = 100
+                      }
+                  } finally {
+                      try { netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } } catch (_: Exception) {}
+                      try { wifiLock?.release() } catch (_: Exception) {}
+                      try { wake?.release() } catch (_: Exception) {}
+                      active = false
+                      curId = ""
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                  }
+              }
+
+              private fun host(): String = Shared.peer?.host?.takeIf { it.isNotEmpty() } ?: curHost
+
+              private fun open(targetHost: String = host()): Socket {
+                  val s = Socket()
+                  s.tcpNoDelay = true
+                  s.sendBufferSize = 4 shl 20
+                  s.receiveBufferSize = 1 shl 20
+                  s.connect(InetSocketAddress(targetHost, 45455), 3500)
+                  s.soTimeout = 15000
+                  return s
+              }
+
+              private fun sendAbortPacket(targetHost: String, id: String) {
+                  if (targetHost.isEmpty() || id.isEmpty()) return
+                  try {
+                      open(targetHost).use { s ->
+                          val o = DataOutputStream(s.getOutputStream())
+                          val i = DataInputStream(s.getInputStream())
+                          o.writeByte('X'.code); o.writeUTF(id); o.flush()
+                          i.readByte()
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun fileId(uri: Uri, name: String, size: Long): String {
+                  val md = MessageDigest.getInstance("SHA-256")
+                  md.update((name + "|" + size).toByteArray())
+                  contentResolver.openInputStream(uri)?.use { ins ->
+                      val b = ByteArray(65536); var got = 0
+                      while (got < b.size) { val r = ins.read(b, got, b.size - got); if (r < 0) break; got += r }
+                      md.update(b, 0, got)
+                  }
+                  return md.digest().take(16).joinToString("") { "%02x".format(it) }
+              }
+
+              private fun chunkLen(idx: Int, size: Long): Int = minOf(Xfer.CHUNK.toLong(), size - idx.toLong() * Xfer.CHUNK).toInt()
+
+              private fun query(id: String, name: String, size: Long): List<Int> {
+                  open().use { s ->
+                      val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
+                      val i = DataInputStream(s.getInputStream())
+                      o.writeByte('Q'.code); o.writeUTF(id); o.writeUTF(name); o.writeLong(size); o.writeInt(Xfer.CHUNK); o.flush()
+                      val n = i.readInt()
+                      val bm = ByteArray((n + 7) / 8)
+                      i.readFully(bm)
+                      return (0 until n).filter { ((bm[it shr 3].toInt() shr (it and 7)) and 1) == 0 }
+                  }
+              }
+
+              private fun finalizeFile(id: String): Boolean {
+                  open().use { s ->
+                      val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
+                      val i = DataInputStream(s.getInputStream())
+                      o.writeByte('E'.code); o.writeUTF(id); o.flush()
+                      return i.readByte().toInt() == 1
+                  }
+              }
+
+              private fun sendOne(item: JSONObject): Boolean {
+                  val uri = Uri.parse(item.getString("uri"))
+                  val name = item.getString("name")
+                  val size = item.optLong("size", 0L)
+                  val id = item.getString("id")
+                  if (size <= 0L) return false
+
+                  var retries = 0
+                  while (active && !cancelled && retries < 40) {
+                      try {
+                          val missing = query(id, name, size)
+                          if (missing.isEmpty()) {
+                              if (finalizeFile(id)) return true
+                          } else {
+                              push(uri, name, id, size, missing)
+                              if (!cancelled && finalizeFile(id)) return true
+                          }
+                      } catch (_: Exception) {
+                          if (cancelled) return false
+                          retries++
+                          Xfer.text = "Paused (reconnecting to resume $name)..."
+                          Thread.sleep(1500)
+                      }
+                  }
+                  return false
+              }
+
+              private fun push(uri: Uri, name: String, id: String, size: Long, missing: List<Int>) {
+                  val q = ConcurrentLinkedQueue(missing)
+                  val remaining = AtomicInteger(missing.size)
+                  val done = AtomicLong(0)
+                  val already = size - missing.sumOf { chunkLen(it, size).toLong() }
+                  val ts = (1..minOf(4, maxOf(1, missing.size))).map { Thread { worker(uri, id, size, q, remaining, done) } }
+                  ts.forEach { it.start() }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  var lastB = 0L; var lastT = System.currentTimeMillis()
+                  while (ts.any { it.isAlive }) {
+                      if (cancelled) break
+                      Thread.sleep(400)
+                      val d = done.get(); val now = System.currentTimeMillis()
+                      val dt = maxOf(1L, now - lastT)
+                      val mb = (d - lastB) / 1048576.0 / (dt / 1000.0)
+                      lastB = d; lastT = now
+                      val pct = minOf(99, ((already + d) * 100 / size).toInt())
+                      Xfer.percent = pct
+                      Xfer.text = "Sending $name • $pct% (${"%.1f".format(mb)} MB/s)"
+                      nm.notify(6, note(Xfer.text, pct))
+                  }
+              }
+
+              private fun worker(uri: Uri, id: String, size: Long, q: ConcurrentLinkedQueue<Int>, remaining: AtomicInteger, done: AtomicLong) {
+                  val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return
+                  val ch = FileInputStream(pfd.fileDescriptor).channel
+                  val arr = ByteArray(Xfer.CHUNK)
+                  var sock: Socket? = null
+                  var out: DataOutputStream? = null
+                  var inp: DataInputStream? = null
+                  try {
+                      while (active && !cancelled && remaining.get() > 0) {
+                          val idx = q.poll()
+                          if (idx == null) { Thread.sleep(60); continue }
+                          try {
+                              if (sock == null) {
+                                  val s = open()
+                                  sock = s
+                                  out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 1 shl 20))
+                                  inp = DataInputStream(s.getInputStream())
+                                  out.writeByte('D'.code); out.writeUTF(id)
+                              }
+                              val len = chunkLen(idx, size)
+                              val bb = ByteBuffer.wrap(arr, 0, len)
+                              while (bb.hasRemaining()) {
+                                  val r = ch.read(bb, idx.toLong() * Xfer.CHUNK + bb.position())
+                                  if (r < 0) break
+                              }
+                              if (bb.hasRemaining()) throw IOException("short read")
+                              val crc = CRC32(); crc.update(arr, 0, len)
+                              out!!.writeInt(idx); out.writeInt(len); out.writeInt(crc.value.toInt()); out.write(arr, 0, len); out.flush()
+                              if (inp!!.readByte().toInt() == 1) {
+                                  remaining.decrementAndGet()
+                                  done.addAndGet(len.toLong())
+                              } else {
+                                  q.add(idx)
+                              }
+                          } catch (_: Exception) {
+                              q.add(idx)
+                              try { sock?.close() } catch (_: Exception) {}
+                              sock = null
+                              Thread.sleep(1000)
+                          }
+                      }
+                      try { out?.writeInt(-1); out?.flush() } catch (_: Exception) {}
+                  } finally {
+                      try { sock?.close() } catch (_: Exception) {}
+                      try { pfd.close() } catch (_: Exception) {}
+                  }
+              }
+          }
+          EOF_4
+
+          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/QrLinkActivity.kt')
+          cat > 'app/src/main/java/com/example/castshare/QrLinkActivity.kt' <<'EOF_5'
+          package com.example.castshare
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.net.ConnectivityManager
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
+          import android.net.wifi.WifiManager
+          import android.net.wifi.WifiNetworkSpecifier
+          import android.os.*
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+          import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+          import com.google.zxing.BarcodeFormat
+          import com.google.zxing.qrcode.QRCodeWriter
+          import java.io.DataOutputStream
+          import java.net.Inet4Address
+          import java.net.InetSocketAddress
+          import java.net.NetworkInterface
+          import java.net.Socket
+
+          /** Bidirectional QR Link: auto-configures hotspot/Wi-Fi and swaps Sender/Receiver roles automatically. */
+          class QrLinkActivity : Activity() {
+              private lateinit var status: TextView
+              private lateinit var qrBox: LinearLayout
+              private val ui = Handler(Looper.getMainLooper())
+              private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = UiKit.BG_OLED
+                  window.navigationBarColor = UiKit.BG_OLED
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(UiKit.dp(this@QrLinkActivity, 18), UiKit.dp(this@QrLinkActivity, 28), UiKit.dp(this@QrLinkActivity, 18), UiKit.dp(this@QrLinkActivity, 32))
+                  }
+
+                  root.addView(UiKit.label(this, "Instant QR Pair", 28f, UiKit.TEXT_PRIMARY, true))
+                  root.addView(UiKit.label(this, "Creates the fastest WPA2 hotspot or Wi-Fi link and auto-assigns Sender & Receiver roles.", 13f, UiKit.TEXT_SECONDARY))
+
+                  val card = UiKit.glassCard(this, 16)
+                  card.addView(UiKit.iosRowButton(this, "📤", "Show QR to Send Files", "Other phone scans to become Receiver", UiKit.IOS_BLUE) {
+                      createSession(myRole = "SEND")
+                  })
+                  card.addView(UiKit.iosRowButton(this, "📥", "Show QR to Receive Files", "Other phone scans to become Sender", UiKit.IOS_GREEN) {
+                      createSession(myRole = "RECV")
+                  })
+                  card.addView(UiKit.iosRowButton(this, "📷", "Scan Partner's QR Code", "Auto-join high-speed Wi-Fi & lock role", UiKit.IOS_PURPLE) {
+                      scanPartnerQr()
+                  })
+                  root.addView(card)
+
+                  status = UiKit.label(this, "Choose a mode above or scan your partner's QR.", 13f, UiKit.TEXT_SECONDARY).apply {
+                      setPadding(0, UiKit.dp(this@QrLinkActivity, 14), 0, UiKit.dp(this@QrLinkActivity, 8))
+                  }
+                  qrBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                  }
+                  root.addView(status)
+                  root.addView(qrBox)
+
+                  val sc = ScrollView(this).apply {
+                      setBackgroundColor(UiKit.BG_OLED)
+                      addView(root)
+                  }
+                  setContentView(sc)
+              }
+
+              private fun getIp(preferAp: Boolean): String? {
+                  val found = mutableListOf<Pair<String, String>>()
+                  for (ni in NetworkInterface.getNetworkInterfaces()) {
+                      if (!ni.isUp || ni.isLoopback) continue
+                      for (a in ni.inetAddresses) {
+                          if (a is Inet4Address && a.isSiteLocalAddress) found.add(Pair(ni.name, a.hostAddress ?: ""))
+                      }
+                  }
+                  val ap = found.firstOrNull { it.first.startsWith("ap") || it.first.startsWith("swlan") || (it.first.startsWith("wlan") && it.first != "wlan0") }
+                  val wl = found.firstOrNull { it.first.startsWith("wlan") }
+                  return (if (preferAp) (ap ?: wl) else (wl ?: ap))?.second
+              }
+
+              private fun makeQr(payload: String): Bitmap {
+                  val m = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 580, 580)
+                  val bmp = Bitmap.createBitmap(580, 580, Bitmap.Config.RGB_565)
+                  for (x in 0 until 580) for (y in 0 until 580) bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
+                  return bmp
+              }
+
+              private fun createSession(myRole: String) {
+                  // Always ensure local receiver service is listening so either side can receive immediately
+                  startForegroundService(Intent(this, ReceiverService::class.java))
+                  val cm = getSystemService(ConnectivityManager::class.java)
+                  val onWifi = cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+
+                  if (onWifi) {
+                      val ip = getIp(false) ?: ""
+                      renderSessionQr(myRole, "", "", ip)
+                  } else {
+                      status.text = "Starting encrypted 5GHz hotspot..."
+                      val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+                      try {
+                          wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                              override fun onStarted(res: WifiManager.LocalOnlyHotspotReservation) {
+                                  hotspot = res
+                                  Web.hotspot = res
+                                  var ssid = ""; var pass = ""
+                                  if (Build.VERSION.SDK_INT >= 30) {
+                                      ssid = res.softApConfiguration.ssid ?: ""
+                                      pass = res.softApConfiguration.passphrase ?: ""
+                                  } else {
+                                      ssid = (res.wifiConfiguration?.SSID ?: "").trim('"')
+                                      pass = res.wifiConfiguration?.preSharedKey ?: ""
+                                  }
+                                  ui.postDelayed({
+                                      val ip = getIp(true) ?: "192.168.43.1"
+                                      renderSessionQr(myRole, ssid, pass, ip)
+                                  }, 1200)
+                              }
+                              override fun onFailed(reason: Int) {
+                                  ui.post { status.text = "Hotspot failed ($reason). Connect both phones to the same Wi-Fi." }
+                              }
+                          }, ui)
+                      } catch (e: Exception) {
+                          status.text = "Error: ${e.message}"
+                      }
+                  }
+              }
+
+              private fun renderSessionQr(myRole: String, ssid: String, pass: String, ip: String) {
+                  val devName = Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL
+                  // Format: CSPAIR|HOST_ROLE|SSID|PASS|HOST_IP|HOST_NAME
+                  val payload = "CSPAIR|$myRole|$ssid|$pass|$ip|$devName"
+                  qrBox.removeAllViews()
+                  val card = UiKit.glassCard(this, 10).apply { gravity = Gravity.CENTER_HORIZONTAL }
+                  val title = if (myRole == "SEND") "Partner scans this to RECEIVE" else "Partner scans this to SEND"
+                  card.addView(UiKit.label(this, title, 16f, UiKit.TEXT_PRIMARY, true))
+                  card.addView(UiKit.label(this, "IP: $ip • WPA2 Encrypted", 12f, UiKit.IOS_GREEN).apply {
+                      setPadding(0, UiKit.dp(this@QrLinkActivity, 2), 0, UiKit.dp(this@QrLinkActivity, 12))
+                  })
+                  val iv = ImageView(this).apply {
+                      setImageBitmap(makeQr(payload))
+                      setPadding(UiKit.dp(this@QrLinkActivity, 10), UiKit.dp(this@QrLinkActivity, 10), UiKit.dp(this@QrLinkActivity, 10), UiKit.dp(this@QrLinkActivity, 10))
+                      background = UiKit.squircle(this@QrLinkActivity, Color.WHITE, radiusDp = 18)
+                  }
+                  card.addView(iv, LinearLayout.LayoutParams(UiKit.dp(this, 240), UiKit.dp(this, 240)))
+                  qrBox.addView(card)
+                  status.text = if (myRole == "SEND") "Waiting for partner to scan — once paired, pick files on Main Screen."
+                  else "Ready as Receiver — waiting for partner to scan and send."
+              }
+
+              private fun scanPartnerQr() {
+                  val scanner = GmsBarcodeScanning.getClient(this)
+                  scanner.startScan()
+                      .addOnSuccessListener { barcode ->
+                          val raw = barcode.rawValue ?: return@addOnSuccessListener
+                          handleScannedPayload(raw)
+                      }
+                      .addOnFailureListener {
+                          status.text = "Scanner unavailable: ${it.message}"
+                      }
+              }
+
+              private fun handleScannedPayload(raw: String) {
+                  if (!raw.startsWith("CSPAIR|")) {
+                      status.text = "Unrecognized QR code."
+                      return
+                  }
+                  val parts = raw.split("|")
+                  if (parts.size < 6) return
+                  val hostRole = parts[1] // SEND or RECV
+                  val ssid = parts[2]
+                  val pass = parts[3]
+                  val hostIp = parts[4]
+                  val hostName = parts[5]
+
+                  val connectAndBind = {
+                      // Start local receiver too so reverse transfers work seamlessly
+                      startForegroundService(Intent(this, ReceiverService::class.java))
+                      Shared.peer = Peer(hostName, hostIp)
+                      // Notify host of our IP so if hostRole == "SEND", host immediately gets our IP as Receiver!
+                      Thread {
+                          try {
+                              val s = Socket()
+                              s.connect(InetSocketAddress(hostIp, 45455), 4000)
+                              val myIp = s.localAddress.hostAddress ?: ""
+                              val myName = Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL
+                              val out = DataOutputStream(s.getOutputStream())
+                              out.writeByte('H'.code) // Handshake reverse-bind packet
+                              out.writeUTF(myName)
+                              out.writeUTF(myIp)
+                              out.flush()
+                              s.close()
+                          } catch (_: Exception) {}
+                      }.start()
+
+                      ui.post {
+                          val assigned = if (hostRole == "SEND") "Receiver" else "Sender"
+                          Toast.makeText(this, "Paired with $hostName ($assigned)", Toast.LENGTH_LONG).show()
+                          finish()
+                      }
+                  }
+
+                  if (ssid.isNotEmpty()) {
+                      status.text = "Joining $ssid..."
+                      val spec = WifiNetworkSpecifier.Builder()
+                          .setSsid(ssid)
+                          .setWpa2Passphrase(pass)
+                          .build()
+                      val req = NetworkRequest.Builder()
+                          .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                          .setNetworkSpecifier(spec)
+                          .build()
+                      val cm = getSystemService(ConnectivityManager::class.java)
+                      cm.requestNetwork(req, object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(network: Network) {
+                              cm.bindProcessToNetwork(network)
+                              connectAndBind()
+                          }
+                      })
+                  } else {
+                      connectAndBind()
+                  }
+              }
+          }
+          EOF_5
+
+          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/ReceiverService.kt')
+          cat > 'app/src/main/java/com/example/castshare/ReceiverService.kt' <<'EOF_6'
+          package com.example.castshare
+
+          import android.app.*
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.MediaStore
+          import android.provider.Settings
+          import java.io.*
+          import java.net.*
+
+          class ReceiverService : Service() {
+              @Volatile private var running = false
+              private var tcp: ServerSocket? = null
+              private var udp: DatagramSocket? = null
+              private var lock: WifiManager.MulticastLock? = null
+              private var hp: WifiManager.WifiLock? = null
+              private var direct: Direct? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  if (i?.action == "STOP") { shutdown(); stopSelf(); return START_NOT_STICKY }
+                  if (!running) {
+                      running = true
+                      Chunks.purgeStale(this)
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.createNotificationChannel(NotificationChannel("svc", "Receiver", NotificationManager.IMPORTANCE_LOW))
+                      val n = Notification.Builder(this, "svc").setSmallIcon(android.R.drawable.stat_sys_download)
+                          .setContentTitle("CastShare is receiving").setContentText("Ready for screens and files").build()
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                      val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                      lock = wm.createMulticastLock("castshare").apply { setReferenceCounted(false); acquire() }
+                      hp = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "castshare:rx").apply { acquire() }
+                      direct = Direct(this, {}, {}).apply { start(); host() }
+                      Thread { udpLoop() }.start()
+                      Thread { tcpLoop() }.start()
+                  }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() { shutdown() }
+
+              private fun shutdown() {
+                  running = false
+                  try { tcp?.close() } catch (_: Exception) {}
+                  try { udp?.close() } catch (_: Exception) {}
+                  try { if (lock?.isHeld == true) lock?.release() } catch (_: Exception) {}
+                  try { hp?.release() } catch (_: Exception) {}
+                  try { direct?.stopHost() } catch (_: Exception) {}
+                  try { direct?.stop() } catch (_: Exception) {}
+              }
+
+              private fun udpLoop() {
+                  try {
+                      val s = DatagramSocket(null).apply { reuseAddress = true; broadcast = true; bind(InetSocketAddress(45454)) }
+                      udp = s
+                      val name = Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL
+                      val buf = ByteArray(256)
+                      while (running) {
+                          val p = DatagramPacket(buf, buf.size)
+                          s.receive(p)
+                          if (String(p.data, 0, p.length) == "CASTSHARE?") {
+                              val r = "CASTSHARE!|$name".toByteArray()
+                              s.send(DatagramPacket(r, r.size, p.address, p.port))
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun tcpLoop() {
+                  try {
+                      val s = ServerSocket().apply { reuseAddress = true; receiveBufferSize = 4 shl 20; bind(InetSocketAddress(45455)) }
+                      tcp = s
+                      while (running) {
+                          val c = s.accept()
+                          Thread { handle(c) }.start()
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun handle(c: Socket) {
+                  try {
+                      c.use {
+                          val inp = DataInputStream(BufferedInputStream(c.getInputStream(), 1 shl 20))
+                          val out = DataOutputStream(c.getOutputStream())
+                          val type = inp.readByte().toInt().toChar()
+                          when (type) {
+                              'Q', 'D', 'E', 'X' -> Chunks.handle(type, inp, out, this)
+                              'H' -> {
+                                  // Reverse-bind handshake from QR scanner: locks scanner as peer target!
+                                  val peerName = inp.readUTF()
+                                  val peerIp = inp.readUTF().ifEmpty { c.inetAddress.hostAddress ?: "" }
+                                  if (peerIp.isNotEmpty()) Shared.peer = Peer(peerName, peerIp)
+                              }
+                              'F' -> receiveFile(inp)
+                              'S' -> Hub.screen(inp, this)
+                              'V' -> {
+                                  val url = inp.readUTF(); val title = inp.readUTF()
+                                  val i = Intent(this, PlayerActivity::class.java).apply { putExtra("url", url); putExtra("title", title) }
+                                  Hub.incoming(this, i, "Video: $title")
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun receiveFile(inp: DataInputStream) {
+                  val name = inp.readUTF(); val size = inp.readLong()
+                  val v = ContentValues().apply {
+                      put(MediaStore.Downloads.DISPLAY_NAME, name)
+                      put(MediaStore.Downloads.RELATIVE_PATH, "Download/CastShare")
+                  }
+                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
+                  contentResolver.openOutputStream(uri)!!.use { o ->
+                      val buf = ByteArray(1 shl 20)
+                      var left = size
+                      while (left > 0) {
+                          val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                          if (r < 0) break
+                          o.write(buf, 0, r); left -= r
+                      }
+                  }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.notify(name.hashCode(), Notification.Builder(this, "svc").setSmallIcon(android.R.drawable.stat_sys_download_done)
+                      .setContentTitle("Received").setContentText("$name saved to Downloads/CastShare").build())
+              }
+          }
+          EOF_6
+
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/MainActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/MainActivity.kt' <<'EOF_4'
+          cat > 'app/src/main/java/com/example/castshare/MainActivity.kt' <<'EOF_7'
           package com.example.castshare
 
           import android.Manifest
           import android.app.Activity
           import android.content.Context
           import android.content.Intent
-          import android.graphics.Color
-          import android.graphics.drawable.GradientDrawable
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.net.wifi.WifiManager
@@ -403,6 +1143,13 @@ jobs:
 
               private val tick = object : Runnable {
                   override fun run() {
+                      val sp = Shared.peer
+                      if (sp != null && peer?.host != sp.host) {
+                          peer = sp
+                          peerBadge.text = "● ${sp.name}"
+                          peerBadge.setTextColor(UiKit.IOS_GREEN)
+                          info.text = "Paired with ${sp.name} (${sp.host})"
+                      }
                       if (this@MainActivity::xferT.isInitialized) {
                           xferT.text = Xfer.text
                           bar.progress = Xfer.percent
@@ -423,7 +1170,6 @@ jobs:
                   }
                   requestPermissions(need.toTypedArray(), 1)
 
-                  // Auto-resume any unfinished transfers from prior sessions without requiring a manual button
                   if (TransferService.hasPending(this)) {
                       startForegroundService(Intent(this, TransferService::class.java).setAction("AUTO_RESUME"))
                   }
@@ -449,7 +1195,6 @@ jobs:
                       setPadding(UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 28), UiKit.dp(this@MainActivity, 18), UiKit.dp(this@MainActivity, 32))
                   }
 
-                  // Top iOS-style Hero Header
                   val header = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -459,7 +1204,7 @@ jobs:
                       layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
                   }
                   titleCol.addView(UiKit.label(this, "CastShare", 32f, UiKit.TEXT_PRIMARY, true))
-                  titleCol.addView(UiKit.label(this, "4K Mirroring • iPhone & Android AirShare", 13f, UiKit.TEXT_SECONDARY))
+                  titleCol.addView(UiKit.label(this, "Quick Share Resume • QR Pair • iOS AirShare", 13f, UiKit.TEXT_SECONDARY))
                   header.addView(titleCol)
 
                   peerBadge = TextView(this).apply {
@@ -472,8 +1217,23 @@ jobs:
                   header.addView(peerBadge)
                   root.addView(header)
 
-                  // Card 1: Receive Mode
-                  val c1 = UiKit.glassCard(this, 18)
+                  // Card 1: Instant QR Pair (Bidirectional Sender <-> Receiver)
+                  val cQr = UiKit.glassCard(this, 18)
+                  cQr.addView(UiKit.label(this, "INSTANT QR PAIR (AUTO SEND / RECEIVE)", 11f, UiKit.TEXT_SECONDARY, true))
+                  cQr.addView(UiKit.iosRowButton(
+                      this, "📲", "QR Pair (App to App)", "Auto-hotspot & auto-role swap on scan", UiKit.IOS_BLUE
+                  ) {
+                      startActivity(Intent(this, QrLinkActivity::class.java))
+                  })
+                  cQr.addView(UiKit.iosRowButton(
+                      this, "", "No-App QR Share (iPhone / Web)", "Scan with Camera — no app needed on target", UiKit.IOS_INDIGO
+                  ) {
+                      startActivity(Intent(this, WebActivity::class.java).putExtra("ios_mode", true))
+                  })
+                  root.addView(cQr)
+
+                  // Card 2: Receive Mode & Nearby Discovery
+                  val c2 = UiKit.glassCard(this)
                   val rxRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
                       gravity = Gravity.CENTER_VERTICAL
@@ -496,15 +1256,11 @@ jobs:
                       status.setTextColor(if (on) UiKit.IOS_GREEN else UiKit.TEXT_SECONDARY)
                   }
                   rxRow.addView(sw)
-                  c1.addView(rxRow)
-                  root.addView(c1)
+                  c2.addView(rxRow)
 
-                  // Card 2: Connect & Discover
-                  val c2 = UiKit.glassCard(this)
-                  c2.addView(UiKit.label(this, "NEARBY & DIRECT", 11f, UiKit.TEXT_SECONDARY, true))
                   val btnRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
-                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = UiKit.dp(this@MainActivity, 10) }
+                      layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = UiKit.dp(this@MainActivity, 12) }
                   }
                   val scanBtn = UiKit.pillButton(this, "🔍 Scan Wi-Fi", UiKit.IOS_BLUE) { scan() }.apply {
                       layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = UiKit.dp(this@MainActivity, 6) }
@@ -521,32 +1277,17 @@ jobs:
 
                   list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                   c2.addView(list)
-                  info = UiKit.label(this, "Tap Scan on same Wi-Fi/Hotspot, or Fast Link without Wi-Fi.", 12f, UiKit.TEXT_SECONDARY).apply {
+                  info = UiKit.label(this, "Use QR Pair above for 1-scan setup, or Scan / Fast Link.", 12f, UiKit.TEXT_SECONDARY).apply {
                       setPadding(0, UiKit.dp(this@MainActivity, 10), 0, 0)
                   }
                   c2.addView(info)
                   root.addView(c2)
 
-                  // Card 3: Send to iPhone / iPad & Cross-Platform
-                  val cApple = UiKit.glassCard(this)
-                  cApple.addView(UiKit.label(this, "IPHONE, IPAD & MAC", 11f, UiKit.TEXT_SECONDARY, true))
-                  cApple.addView(UiKit.iosRowButton(
-                      this, "", "Send to iPhone / iPad", "Instant QR AirShare • No app needed on iOS", UiKit.IOS_INDIGO
-                  ) {
-                      startActivity(Intent(this, WebActivity::class.java).putExtra("ios_mode", true))
-                  })
-                  cApple.addView(UiKit.iosRowButton(
-                      this, "🖥", "Mirror Screen to iPhone / Browser", "Live 60fps Safari stream via QR code", UiKit.IOS_PURPLE
-                  ) {
-                      startActivity(Intent(this, WebActivity::class.java).putExtra("auto_cast", true))
-                  })
-                  root.addView(cApple)
-
-                  // Card 4: Android-to-Android & TV Share
+                  // Card 3: Share & Cast
                   val c3 = UiKit.glassCard(this)
                   c3.addView(UiKit.label(this, "SHARE & CAST", 11f, UiKit.TEXT_SECONDARY, true))
-                  c3.addView(UiKit.iosRowButton(this, "📁", "Send Files", "Auto-resuming parallel chunks at full speed", UiKit.IOS_BLUE) { pickFiles() })
-                  c3.addView(UiKit.iosRowButton(this, "📲", "Cast My Screen", "Hardware HEVC/H.264 up to 4K", UiKit.IOS_PURPLE) { castScreen() })
+                  c3.addView(UiKit.iosRowButton(this, "📁", "Send Files", "Auto-resumes on drop, stops cleanly at 100%", UiKit.IOS_BLUE) { pickFiles() })
+                  c3.addView(UiKit.iosRowButton(this, "🖥", "Cast My Screen", "Hardware HEVC/H.264 up to 4K", UiKit.IOS_PURPLE) { castScreen() })
                   c3.addView(UiKit.iosRowButton(this, "🎬", "Cast Video to Peer", "Stream original file via VLC engine", UiKit.IOS_ORANGE) { pickVideo(102) })
                   c3.addView(UiKit.iosRowButton(this, "📺", "Cast to Chromecast / Google TV", "Stream local media to TV", UiKit.IOS_RED) {
                       startActivity(Intent(this, TvActivity::class.java))
@@ -562,20 +1303,20 @@ jobs:
                       setPadding(0, UiKit.dp(this@MainActivity, 6), 0, 0)
                   }
                   c3.addView(xferT)
-                  c3.addView(UiKit.iosRowButton(this, "⏹", "Cancel Active Transfer", "Clear queue and stop sending", UiKit.IOS_RED) {
+                  c3.addView(UiKit.iosRowButton(this, "⏹", "Cancel & Delete Partial Files", "Stops transfer and purges unfinished data", UiKit.IOS_RED) {
                       startService(Intent(this, TransferService::class.java).setAction("STOP"))
                   })
                   root.addView(c3)
 
-                  // Card 5: Utilities
+                  // Card 4: Utilities
                   val c4 = UiKit.glassCard(this)
                   c4.addView(UiKit.label(this, "UTILITIES", 11f, UiKit.TEXT_SECONDARY, true))
                   c4.addView(UiKit.iosRowButton(this, "🧭", "Private Browser", "Tracker shield & direct video cast", UiKit.IOS_GREEN) {
                       startActivity(Intent(this, BrowserActivity::class.java))
                   })
-                  c4.addView(UiKit.iosRowButton(this, "📤", "Quick Share / System Sheet", "Send via Android Quick Share", UiKit.IOS_BLUE) { pickAny(104) })
+                  c4.addView(UiKit.iosRowButton(this, "📤", "System Quick Share", "Send via Android Quick Share", UiKit.IOS_BLUE) { pickAny(104) })
                   c4.addView(UiKit.iosRowButton(this, "📦", "Share CastShare APK", "Send this app to another Android", UiKit.IOS_TEAL) { shareApp() })
-                  c4.addView(UiKit.iosRowButton(this, "🔋", "Unrestricted Background", "Prevent Android from pausing transfers", UiKit.IOS_ORANGE) {
+                  c4.addView(UiKit.iosRowButton(this, "🔋", "Unrestricted Background", "Prevent OS from killing transfers", UiKit.IOS_ORANGE) {
                       startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                   })
                   root.addView(c4)
@@ -620,7 +1361,7 @@ jobs:
               }
 
               private fun scan() {
-                  info.text = "Scanning all Wi-Fi & hotspot subnets..."
+                  info.text = "Scanning Wi-Fi & hotspot subnets..."
                   Thread {
                       val found = mutableMapOf<String, Peer>()
                       val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -662,7 +1403,7 @@ jobs:
               private fun showPeers(peers: List<Peer>) {
                   list.removeAllViews()
                   if (peers.isEmpty()) {
-                      info.text = "No Android receiver found. Turn on Receive Mode on the other phone, or use Send to iPhone."
+                      info.text = "No receiver found. Use QR Pair above for instant connection."
                       return
                   }
                   info.text = "Tap a device to connect:"
@@ -686,19 +1427,19 @@ jobs:
                   for (d in ds) {
                       list.addView(UiKit.iosRowButton(this, "⚡", d.deviceName, "Wi-Fi Direct 5GHz", UiKit.IOS_TEAL) {
                           direct.connect(d)
-                          info.text = "Connecting to ${d.deviceName}... Accept invitation on target phone."
+                          info.text = "Connecting to ${d.deviceName}..."
                       })
                   }
               }
 
               private fun castScreen() {
-                  if (peer == null) { info.text = "Select a nearby device first."; return }
+                  if (peer == null) { info.text = "Pair or select a device first."; return }
                   val mpm = getSystemService(MediaProjectionManager::class.java)
                   startActivityForResult(mpm.createScreenCaptureIntent(), 100)
               }
 
               private fun pickFiles() {
-                  if (peer == null) { info.text = "Select a nearby device first."; return }
+                  if (peer == null) { info.text = "Pair or select a device first."; return }
                   val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                       addCategory(Intent.CATEGORY_OPENABLE)
                       type = "*/*"
@@ -789,7 +1530,7 @@ jobs:
                       putExtra("host", p.host)
                   }
                   startForegroundService(i)
-                  info.text = "Sending ${l.size} file(s) with auto-resume protection."
+                  info.text = "Sending ${l.size} file(s)..."
               }
 
               private fun pickAny(code: Int) {
@@ -814,298 +1555,125 @@ jobs:
                   } catch (e: Exception) { info.text = "Could not share APK: ${e.message}" }
               }
           }
-          EOF_4
+          EOF_7
 
-          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/TransferService.kt')
-          cat > 'app/src/main/java/com/example/castshare/TransferService.kt' <<'EOF_5'
+          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Direct.kt')
+          cat > 'app/src/main/java/com/example/castshare/Direct.kt' <<'EOF_8'
           package com.example.castshare
 
-          import android.app.*
-          import android.content.Context
-          import android.content.Intent
-          import android.content.pm.ServiceInfo
-          import android.graphics.drawable.Icon
-          import android.net.ConnectivityManager
-          import android.net.Network
-          import android.net.Uri
-          import android.net.wifi.WifiManager
-          import android.os.IBinder
-          import android.os.PowerManager
-          import android.provider.OpenableColumns
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.io.*
-          import java.net.InetSocketAddress
-          import java.net.Socket
-          import java.nio.ByteBuffer
-          import java.security.MessageDigest
-          import java.util.concurrent.ConcurrentLinkedQueue
-          import java.util.concurrent.atomic.AtomicInteger
-          import java.util.concurrent.atomic.AtomicLong
-          import java.util.zip.CRC32
+          import android.content.*
+          import android.net.wifi.WpsInfo
+          import android.net.wifi.p2p.*
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import java.io.File
 
-          /** Background file sender with automatic network recovery and zero-click resume. */
-          class TransferService : Service() {
-              companion object {
-                  fun hasPending(ctx: Context): Boolean {
-                      val raw = ctx.getSharedPreferences("xfer", 0).getString("q", "[]") ?: "[]"
-                      return try { JSONArray(raw).length() > 0 } catch (_: Exception) { false }
-                  }
-              }
+          class Direct(
+              private val ctx: Context,
+              private val onPeers: (List<WifiP2pDevice>) -> Unit,
+              private val onLink: (String) -> Unit,
+              private val onState: (String) -> Unit = {}
+          ) {
+              private val wp = ctx.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
+              private val ch = wp.initialize(ctx, Looper.getMainLooper(), null)
+              private val ui = Handler(Looper.getMainLooper())
+              @Volatile private var started = false
 
-              @Volatile private var active = false
-              @Volatile private var networkReady = true
-              private var curHost = ""
-              private var wifiLock: WifiManager.WifiLock? = null
-              private var wake: PowerManager.WakeLock? = null
-              private var netCb: ConnectivityManager.NetworkCallback? = null
-
-              override fun onBind(i: Intent?): IBinder? = null
-
-              private fun prefs() = getSharedPreferences("xfer", 0)
-              @Synchronized private fun load(): JSONArray = try { JSONArray(prefs().getString("q", "[]")) } catch (_: Exception) { JSONArray() }
-              @Synchronized private fun store(a: JSONArray) { prefs().edit().putString("q", a.toString()).apply() }
-              @Synchronized private fun add(o: JSONObject) { val a = load(); a.put(o); store(a) }
-              @Synchronized private fun first(): JSONObject? = load().optJSONObject(0)
-              @Synchronized private fun dropFirst() {
-                  val a = load(); val b = JSONArray()
-                  for (n in 1 until a.length()) b.put(a.get(n))
-                  store(b)
-              }
-
-              private fun note(text: String, pct: Int): Notification {
-                  val stop = PendingIntent.getService(this, 6, Intent(this, TransferService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
-                  val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Cancel", stop).build()
-                  return Notification.Builder(this, "xfer").setSmallIcon(android.R.drawable.stat_sys_upload)
-                      .setContentTitle("CastShare transfer").setContentText(text).setOngoing(true)
-                      .setProgress(100, pct, false).addAction(act).build()
-              }
-
-              private fun nameOf(u: Uri): String {
-                  var n = "file"
-                  contentResolver.query(u, null, null, null, null)?.use { c ->
-                      if (c.moveToFirst()) {
-                          val a = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                          if (a >= 0) n = c.getString(a)
-                      }
-                  }
-                  return n
-              }
-
-              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i?.action == "STOP") {
-                      active = false
-                      store(JSONArray())
-                      Xfer.text = "Transfer cancelled"
-                      Xfer.percent = 0
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(NotificationChannel("xfer", "Transfers", NotificationManager.IMPORTANCE_LOW))
-                  startForeground(6, note("Preparing transfer...", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-
-                  val host = i?.getStringExtra("host") ?: ""
-                  val uris = i?.getParcelableArrayListExtra<Uri>("uris")
-                  if (uris != null) {
-                      for (u in uris) {
-                          add(JSONObject().put("uri", u.toString()).put("name", nameOf(u)).put("host", host))
-                      }
-                  }
-                  if (load().length() == 0) {
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
-                  if (!active) {
-                      active = true
-                      registerNetWatcher()
-                      Thread { runQueue() }.start()
-                  }
-                  return START_STICKY
-              }
-
-              private fun registerNetWatcher() {
-                  try {
-                      val cm = getSystemService(ConnectivityManager::class.java)
-                      val cb = object : ConnectivityManager.NetworkCallback() {
-                          override fun onAvailable(network: Network) { networkReady = true }
-                          override fun onLost(network: Network) { networkReady = false }
-                      }
-                      cm.registerDefaultNetworkCallback(cb)
-                      netCb = cb
-                  } catch (_: Exception) {}
-              }
-
-              private fun runQueue() {
-                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                  wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "castshare:xfer").apply { acquire() }
-                  wake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "castshare:xfer").apply {
-                      acquire(6 * 60 * 60 * 1000L)
-                  }
-                  try {
-                      while (active) {
-                          val item = first() ?: break
-                          curHost = item.optString("host")
-                          val ok = sendOne(item)
-                          if (!active) break
-                          if (!ok) Xfer.text = "Skipped unreachable file: " + item.optString("name")
-                          dropFirst()
-                      }
-                      if (active) {
-                          Xfer.text = "All files delivered"
-                          Xfer.percent = 100
-                      }
-                  } finally {
-                      try { netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } } catch (_: Exception) {}
-                      try { wifiLock?.release() } catch (_: Exception) {}
-                      try { wake?.release() } catch (_: Exception) {}
-                      active = false
-                      stopSelf()
-                  }
-              }
-
-              private fun host(): String = Shared.peer?.host ?: curHost
-
-              private fun open(): Socket {
-                  val s = Socket()
-                  s.tcpNoDelay = true
-                  s.sendBufferSize = 4 shl 20
-                  s.receiveBufferSize = 1 shl 20
-                  s.connect(InetSocketAddress(host(), 45455), 4000)
-                  s.soTimeout = 20000
-                  return s
-              }
-
-              private fun fileId(uri: Uri, name: String, size: Long): String {
-                  val md = MessageDigest.getInstance("SHA-256")
-                  md.update((name + "|" + size).toByteArray())
-                  contentResolver.openInputStream(uri)?.use { ins ->
-                      val b = ByteArray(65536); var got = 0
-                      while (got < b.size) { val r = ins.read(b, got, b.size - got); if (r < 0) break; got += r }
-                      md.update(b, 0, got)
-                  }
-                  return md.digest().take(16).joinToString("") { "%02x".format(it) }
-              }
-
-              private fun chunkLen(idx: Int, size: Long): Int = minOf(Xfer.CHUNK.toLong(), size - idx.toLong() * Xfer.CHUNK).toInt()
-
-              private fun query(id: String, name: String, size: Long): List<Int> {
-                  open().use { s ->
-                      val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
-                      val i = DataInputStream(s.getInputStream())
-                      o.writeByte('Q'.code); o.writeUTF(id); o.writeUTF(name); o.writeLong(size); o.writeInt(Xfer.CHUNK); o.flush()
-                      val n = i.readInt()
-                      val bm = ByteArray((n + 7) / 8)
-                      i.readFully(bm)
-                      return (0 until n).filter { ((bm[it shr 3].toInt() shr (it and 7)) and 1) == 0 }
-                  }
-              }
-
-              private fun finalizeFile(id: String): Boolean {
-                  open().use { s ->
-                      val o = DataOutputStream(BufferedOutputStream(s.getOutputStream()))
-                      val i = DataInputStream(s.getInputStream())
-                      o.writeByte('E'.code); o.writeUTF(id); o.flush()
-                      return i.readByte().toInt() == 1
-                  }
-              }
-
-              private fun sendOne(item: JSONObject): Boolean {
-                  val uri = Uri.parse(item.getString("uri"))
-                  val name = item.getString("name")
-                  val size = try { contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L } catch (_: Exception) { 0L }
-                  if (size <= 0L) return false
-                  val id = fileId(uri, name, size)
-                  var backoffMs = 1000L
-                  while (active) {
+              private val rx = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, i: Intent) {
                       try {
-                          val missing = query(id, name, size)
-                          if (missing.isNotEmpty()) push(uri, name, id, size, missing)
-                          if (finalizeFile(id)) return true
-                      } catch (_: Exception) {
-                          Xfer.text = "Interrupted — auto-resuming $name..."
-                          Thread.sleep(backoffMs)
-                          backoffMs = minOf(5000L, backoffMs + 500L)
-                      }
-                  }
-                  return false
-              }
-
-              private fun push(uri: Uri, name: String, id: String, size: Long, missing: List<Int>) {
-                  val q = ConcurrentLinkedQueue(missing)
-                  val remaining = AtomicInteger(missing.size)
-                  val done = AtomicLong(0)
-                  val already = size - missing.sumOf { chunkLen(it, size).toLong() }
-                  val ts = (1..minOf(4, maxOf(1, missing.size))).map { Thread { worker(uri, id, size, q, remaining, done) } }
-                  ts.forEach { it.start() }
-                  val nm = getSystemService(NotificationManager::class.java)
-                  var lastB = 0L; var lastT = System.currentTimeMillis()
-                  while (ts.any { it.isAlive }) {
-                      Thread.sleep(400)
-                      val d = done.get(); val now = System.currentTimeMillis()
-                      val dt = maxOf(1L, now - lastT)
-                      val mb = (d - lastB) / 1048576.0 / (dt / 1000.0)
-                      lastB = d; lastT = now
-                      val pct = ((already + d) * 100 / size).toInt()
-                      Xfer.percent = pct
-                      Xfer.text = "Sending $name • $pct% (${"%.1f".format(mb)} MB/s)"
-                      nm.notify(6, note(Xfer.text, pct))
+                          when (i.action) {
+                              WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                                  wp.requestPeers(ch) { peers -> onPeers(peers.deviceList.toList()) }
+                              }
+                              WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                                  wp.requestConnectionInfo(ch) { ci ->
+                                      if (!ci.groupFormed) return@requestConnectionInfo
+                                      if (!ci.isGroupOwner) {
+                                          val goIp = ci.groupOwnerAddress?.hostAddress
+                                          if (!goIp.isNullOrEmpty()) onLink(goIp)
+                                      } else {
+                                          onState("Group formed. Resolving peer IP...")
+                                          resolveClientIp(0)
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (_: SecurityException) {}
                   }
               }
 
-              private fun worker(uri: Uri, id: String, size: Long, q: ConcurrentLinkedQueue<Int>, remaining: AtomicInteger, done: AtomicLong) {
-                  val pfd = contentResolver.openFileDescriptor(uri, "r") ?: return
-                  val ch = FileInputStream(pfd.fileDescriptor).channel
-                  val arr = ByteArray(Xfer.CHUNK)
-                  var sock: Socket? = null
-                  var out: DataOutputStream? = null
-                  var inp: DataInputStream? = null
+              private fun resolveClientIp(attempt: Int) {
+                  if (attempt > 15) return
+                  Thread {
+                      val ip = findP2pClientFromArp()
+                      if (ip != null) ui.post { onLink(ip) }
+                      else ui.postDelayed({ resolveClientIp(attempt + 1) }, 600)
+                  }.start()
+              }
+
+              private fun findP2pClientFromArp(): String? {
                   try {
-                      while (active && remaining.get() > 0) {
-                          val idx = q.poll()
-                          if (idx == null) { Thread.sleep(80); continue }
-                          try {
-                              if (sock == null) {
-                                  val s = open()
-                                  sock = s
-                                  out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 1 shl 20))
-                                  inp = DataInputStream(s.getInputStream())
-                                  out.writeByte('D'.code); out.writeUTF(id)
+                      val arp = File("/proc/net/arp")
+                      if (arp.exists()) {
+                          for (line in arp.readLines().drop(1)) {
+                              val cols = line.trim().split(Regex("\\s+"))
+                              if (cols.size >= 6) {
+                                  val ip = cols[0]; val flags = cols[2]; val iface = cols[5]
+                                  if (flags != "0x0" && (iface.startsWith("p2p") || ip.startsWith("192.168.49.")) && !ip.endsWith(".1")) return ip
                               }
-                              val len = chunkLen(idx, size)
-                              val bb = ByteBuffer.wrap(arr, 0, len)
-                              while (bb.hasRemaining()) {
-                                  val r = ch.read(bb, idx.toLong() * Xfer.CHUNK + bb.position())
-                                  if (r < 0) break
-                              }
-                              if (bb.hasRemaining()) throw IOException("short read")
-                              val crc = CRC32(); crc.update(arr, 0, len)
-                              out!!.writeInt(idx); out.writeInt(len); out.writeInt(crc.value.toInt()); out.write(arr, 0, len); out.flush()
-                              if (inp!!.readByte().toInt() == 1) {
-                                  remaining.decrementAndGet()
-                                  done.addAndGet(len.toLong())
-                              } else {
-                                  q.add(idx)
-                              }
-                          } catch (_: Exception) {
-                              q.add(idx)
-                              try { sock?.close() } catch (_: Exception) {}
-                              sock = null
-                              Xfer.text = "Signal dipped — auto-resuming..."
-                              Thread.sleep(1000)
                           }
                       }
-                      try { out?.writeInt(-1); out?.flush() } catch (_: Exception) {}
-                  } finally {
-                      try { sock?.close() } catch (_: Exception) {}
-                      try { pfd.close() } catch (_: Exception) {}
+                  } catch (_: Exception) {}
+                  return null
+              }
+
+              fun start() {
+                  if (started) return
+                  started = true
+                  val f = IntentFilter().apply {
+                      addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
+                      addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
                   }
+                  if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(rx, f, Context.RECEIVER_EXPORTED)
+                  else ctx.registerReceiver(rx, f)
+              }
+
+              fun stop() {
+                  if (!started) return
+                  started = false
+                  try { ctx.unregisterReceiver(rx) } catch (_: Exception) {}
+              }
+
+              fun discover() {
+                  try {
+                      wp.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                          override fun onSuccess() { try { wp.discoverPeers(ch, null) } catch (_: SecurityException) {} }
+                          override fun onFailure(r: Int) { try { wp.discoverPeers(ch, null) } catch (_: SecurityException) {} }
+                      })
+                  } catch (_: SecurityException) {}
+              }
+
+              fun host() {
+                  try {
+                      wp.requestGroupInfo(ch) { grp ->
+                          if (grp == null) try { wp.createGroup(ch, null) } catch (_: SecurityException) {}
+                      }
+                  } catch (_: SecurityException) {}
+              }
+
+              fun stopHost() { try { wp.removeGroup(ch, null) } catch (_: SecurityException) {} }
+
+              fun connect(d: WifiP2pDevice) {
+                  val c = WifiP2pConfig().apply { deviceAddress = d.deviceAddress; wps.setup = WpsInfo.PBC; groupOwnerIntent = 0 }
+                  try { wp.connect(ch, c, null) } catch (_: SecurityException) {}
               }
           }
-          EOF_5
+          EOF_8
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/WebActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/WebActivity.kt' <<'EOF_6'
+          cat > 'app/src/main/java/com/example/castshare/WebActivity.kt' <<'EOF_9'
           package com.example.castshare
 
           import android.Manifest
@@ -1128,7 +1696,6 @@ jobs:
           import java.net.NetworkInterface
           import java.security.SecureRandom
 
-          /** Cross-platform AirShare bridge for iPhone, iPad, Mac, and PC browsers. */
           class WebActivity : Activity() {
               private lateinit var status: TextView
               private lateinit var box: LinearLayout
@@ -1149,18 +1716,17 @@ jobs:
                       setPadding(UiKit.dp(this@WebActivity, 18), UiKit.dp(this@WebActivity, 28), UiKit.dp(this@WebActivity, 18), UiKit.dp(this@WebActivity, 32))
                   }
 
-                  val isIos = intent.getBooleanExtra("ios_mode", false)
-                  root.addView(UiKit.label(this, if (isIos) "Send to iPhone & iPad" else "Browser AirShare", 28f, UiKit.TEXT_PRIMARY, true))
-                  root.addView(UiKit.label(this, "Scan with iPhone Camera to join Wi-Fi & open Safari — zero apps required.", 13f, UiKit.TEXT_SECONDARY))
+                  root.addView(UiKit.label(this, "No-App QR AirShare", 28f, UiKit.TEXT_PRIMARY, true))
+                  root.addView(UiKit.label(this, "Works on iPhone, iPad, Mac, PC, or Android without installing any app.", 13f, UiKit.TEXT_SECONDARY))
 
                   val card = UiKit.glassCard(this, 16)
-                  card.addView(UiKit.iosRowButton(this, "1", "Start AirShare Bridge", "Uses current Wi-Fi or creates instant hotspot", UiKit.IOS_BLUE) { start() })
-                  card.addView(UiKit.iosRowButton(this, "2", "Select Photos, Videos & Files", "Queue items for iPhone / iPad download", UiKit.IOS_INDIGO) { pick() })
-                  card.addView(UiKit.iosRowButton(this, "3", "Live Mirror Screen to Safari", "Stream Android display to iPhone", UiKit.IOS_PURPLE) { cast() })
-                  card.addView(UiKit.iosRowButton(this, "⏹", "End Session", "Close hotspot and revoke link", UiKit.IOS_RED) { stopAll() })
+                  card.addView(UiKit.iosRowButton(this, "1", "Start AirShare Bridge", "Uses current Wi-Fi or creates WPA2 hotspot", UiKit.IOS_BLUE) { start() })
+                  card.addView(UiKit.iosRowButton(this, "2", "Add Files to Send", "Select photos, videos, or documents", UiKit.IOS_INDIGO) { pick() })
+                  card.addView(UiKit.iosRowButton(this, "3", "Mirror Screen to Browser", "Live 60fps stream in Safari / Chrome", UiKit.IOS_PURPLE) { cast() })
+                  card.addView(UiKit.iosRowButton(this, "⏹", "End Session", "Close hotspot and revoke access", UiKit.IOS_RED) { stopAll() })
                   root.addView(card)
 
-                  status = UiKit.label(this, "Ready — tap Step 1 to begin.", 13f, UiKit.TEXT_SECONDARY).apply {
+                  status = UiKit.label(this, "Starting...", 13f, UiKit.TEXT_SECONDARY).apply {
                       setPadding(0, UiKit.dp(this@WebActivity, 14), 0, UiKit.dp(this@WebActivity, 6))
                   }
                   box = LinearLayout(this).apply {
@@ -1175,10 +1741,7 @@ jobs:
                       addView(root)
                   }
                   setContentView(sc)
-
-                  if (isIos || intent.getBooleanExtra("auto_cast", false)) {
-                      start()
-                  }
+                  start()
               }
 
               private fun lanIp(hotspot: Boolean): String? {
@@ -1222,17 +1785,17 @@ jobs:
                   val ip = lanIp(hot)
                   box.removeAllViews()
                   if (ip == null) {
-                      status.text = "Waiting for network IP... Try again in 2 seconds."
+                      status.text = "Waiting for network IP..."
                       return
                   }
                   val url = "http://$ip:8080/${Web.token}/"
                   status.text = "Active URL: $url"
                   status.setTextColor(UiKit.IOS_GREEN)
                   if (wifiQr != null) {
-                      addQr("Step A • Connect iPhone Wi-Fi", "Point iPhone Camera at this QR to join private Wi-Fi", wifiQr)
-                      addQr("Step B • Open Safari AirShare", "Scan second QR to download files or watch screen", url)
+                      addQr("Step A • Scan with Camera to Join Wi-Fi", "Works on iPhone & Android Camera", wifiQr)
+                      addQr("Step B • Scan to Send & Receive in Browser", "Two-way file transfer + live screen", url)
                   } else {
-                      addQr("Scan with iPhone Camera", "Opens Safari directly (both devices on same Wi-Fi)", url)
+                      addQr("Scan with Camera", "Opens two-way transfer & screen page", url)
                   }
               }
 
@@ -1254,7 +1817,7 @@ jobs:
               }
 
               private fun startHotspot() {
-                  status.text = "Creating private iPhone hotspot..."
+                  status.text = "Creating encrypted hotspot..."
                   val wm = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
                   try {
                       wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
@@ -1272,7 +1835,7 @@ jobs:
                               ui.postDelayed({ showLinks("WIFI:T:WPA;S:$ssid;P:$pass;;") }, 1500)
                           }
                           override fun onFailed(reason: Int) {
-                              ui.post { status.text = "Hotspot unavailable ($reason). Connect both devices to the same Wi-Fi." }
+                              ui.post { status.text = "Hotspot unavailable ($reason). Join the same Wi-Fi on both devices." }
                           }
                       }, ui)
                   } catch (e: Exception) { status.text = "Hotspot error: ${e.message}" }
@@ -1311,7 +1874,7 @@ jobs:
                           putExtra("code", res); putExtra("data", data); putExtra("web", true)
                       }
                       startForegroundService(i)
-                      status.text = "Live screen stream active — tap 'Watch Screen' on iPhone."
+                      status.text = "Live screen stream active."
                   } else if (req == 21) {
                       val uris = mutableListOf<Uri>()
                       val cd = data.clipData
@@ -1326,16 +1889,18 @@ jobs:
                                   if (z >= 0) size = c.getLong(z)
                               }
                           }
-                          Web.files.add(Web.Entry(u, name, size))
+                          if (Web.files.none { it.name == name && it.size == size }) {
+                              Web.files.add(Web.Entry(u, name, size))
+                          }
                       }
-                      status.text = "${Web.files.size} file(s) ready for iPhone download."
+                      status.text = "${Web.files.size} file(s) ready in browser."
                   }
               }
           }
-          EOF_6
+          EOF_9
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/WebService.kt')
-          cat > 'app/src/main/java/com/example/castshare/WebService.kt' <<'EOF_7'
+          cat > 'app/src/main/java/com/example/castshare/WebService.kt' <<'EOF_10'
           package com.example.castshare
 
           import android.app.*
@@ -1348,7 +1913,6 @@ jobs:
           import java.io.*
           import java.net.*
 
-          /** iOS-styled local HTTP server for iPhone, iPad, and desktop browsers. */
           class WebService : Service() {
               private var srv: ServerSocket? = null
               override fun onBind(i: Intent?): IBinder? = null
@@ -1363,7 +1927,7 @@ jobs:
                   val stop = PendingIntent.getService(this, 5, Intent(this, WebService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
                   val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Stop", stop).build()
                   startForeground(5, Notification.Builder(this, "web").setSmallIcon(android.R.drawable.ic_menu_share)
-                      .setContentTitle("CastShare iOS / Web Bridge active").addAction(act).build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                      .setContentTitle("CastShare AirShare active").addAction(act).build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
                   if (srv == null) Thread { loop() }.start()
                   return START_NOT_STICKY
               }
@@ -1447,20 +2011,32 @@ jobs:
 
               private fun upload(ins: InputStream, out: OutputStream, h: Map<String, String>) {
                   val len = h["content-length"]?.toLongOrNull() ?: 0L
-                  val name = URLDecoder.decode(h["x-name"] ?: "iphone_upload.bin", "UTF-8").replace(Regex("[/\\\\]"), "_")
+                  val name = URLDecoder.decode(h["x-name"] ?: "upload.bin", "UTF-8").replace(Regex("[/\\\\]"), "_")
                   val v = ContentValues().apply {
                       put(MediaStore.Downloads.DISPLAY_NAME, name)
                       put(MediaStore.Downloads.RELATIVE_PATH, "Download/CastShare")
                   }
                   val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
-                  contentResolver.openOutputStream(uri)!!.use { o ->
-                      val buf = ByteArray(1 shl 20)
-                      var left = len
-                      while (left > 0) {
-                          val n = ins.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                          if (n < 0) break
-                          o.write(buf, 0, n); left -= n
+                  var written = 0L
+                  try {
+                      contentResolver.openOutputStream(uri)!!.use { o ->
+                          val buf = ByteArray(1 shl 20)
+                          var left = len
+                          while (left > 0) {
+                              val n = ins.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                              if (n < 0) break
+                              o.write(buf, 0, n); left -= n; written += n
+                          }
                       }
+                      if (written < len) {
+                          // Incomplete upload: delete partial file automatically
+                          contentResolver.delete(uri, null, null)
+                          send(out, "499 Client Closed", "text/plain", "incomplete".toByteArray())
+                          return
+                      }
+                  } catch (_: Exception) {
+                      try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                      return
                   }
                   send(out, "200 OK", "text/plain", "ok".toByteArray())
               }
@@ -1501,7 +2077,7 @@ jobs:
               private fun playPage(i: String) = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>" +
                   "<body style='margin:0;background:#000;color:#fff;font-family:-apple-system,BlinkMacSystemFont,sans-serif'>" +
                   "<video controls autoplay playsinline style='width:100%;max-height:88vh;background:#000' src='../v/$i'></video>" +
-                  "<p style='padding:12px 18px;color:#8e8e93'>Tip: Tap the Share icon in Safari or <a style='color:#0a84ff' href='../f/$i'>Save to Files</a>.</p></body>"
+                  "<p style='padding:12px 18px;color:#8e8e93'><a style='color:#0a84ff' href='../f/$i'>Download file</a></p></body>"
 
               private fun index(): String {
                   val sb = StringBuilder("<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'><title>CastShare AirShare</title>")
@@ -1509,18 +2085,18 @@ jobs:
                   sb.append(".card{background:#1c1c1e;border:1px solid #38383a;border-radius:22px;padding:18px;margin:14px 0}")
                   sb.append("a.btn{display:inline-block;background:#0a84ff;color:#fff;font-weight:600;padding:11px 18px;border-radius:14px;text-decoration:none;margin:6px 8px 0 0}")
                   sb.append("a.purple{background:#bf5af2}a.green{background:#30d158;color:#000}small{color:#8e8e93}</style></head><body>")
-                  sb.append("<h1 style='margin:0;font-size:30px'>CastShare</h1><small>iPhone &amp; iPad AirShare Bridge</small>")
-                  sb.append("<div class=card><b>Live Android Screen</b><br><small>60fps Safari stream</small><br><a class='btn purple' href='screen'>Watch Screen</a></div>")
-                  sb.append("<div class=card><b>Files Ready for iPhone</b><br>")
-                  if (Web.files.isEmpty()) sb.append("<small>No files queued yet. Refresh after picking files on Android.</small>")
+                  sb.append("<h1 style='margin:0;font-size:30px'>CastShare</h1><small>Bidirectional AirShare (No App Required)</small>")
+                  sb.append("<div class=card><b>Live Screen</b><br><small>Real-time mirror</small><br><a class='btn purple' href='screen'>Watch Screen</a></div>")
+                  sb.append("<div class=card><b>Receive Files from Host</b><br>")
+                  if (Web.files.isEmpty()) sb.append("<small>No files shared yet. Refresh after adding files on host.</small>")
                   Web.files.forEachIndexed { i, e ->
                       sb.append("<p style='margin:12px 0'><b>" + esc(e.name) + "</b> <small>(" + maxOf(1L, e.size / 1048576) + " MB)</small><br>")
-                      sb.append("<a class=btn href='f/$i'>Save to iPhone</a><a class='btn green' href='p/$i'>Play</a></p>")
+                      sb.append("<a class=btn href='f/$i'>Download</a><a class='btn green' href='p/$i'>Play</a></p>")
                   }
-                  sb.append("</div><div class=card><b>Send from iPhone to Android</b><br><small>Photos, videos, or Files app</small><br><br>")
-                  sb.append("<input type=file id=f multiple style='color:#8e8e93'><br><a class=btn href='#' onclick='up();return false'>Send to Android</a>")
+                  sb.append("</div><div class=card><b>Send Files to Host</b><br><small>Select photos, videos, or files</small><br><br>")
+                  sb.append("<input type=file id=f multiple style='color:#8e8e93'><br><a class=btn href='#' onclick='up();return false'>Send Files</a>")
                   sb.append("<progress id=p value=0 max=100 style='width:100%;margin-top:12px'></progress><div id=s style='margin-top:6px;color:#30d158'></div></div>")
-                  sb.append("<script>function up(){var fs=document.getElementById('f').files;var n=0;function nx(){if(n>=fs.length){document.getElementById('s').textContent='Sent to Android Downloads/CastShare';return}")
+                  sb.append("<script>function up(){var fs=document.getElementById('f').files;var n=0;function nx(){if(n>=fs.length){document.getElementById('s').textContent='All files sent cleanly';return}")
                   sb.append("var f=fs[n];var x=new XMLHttpRequest();x.open('POST','up');x.setRequestHeader('X-Name',encodeURIComponent(f.name));")
                   sb.append("x.upload.onprogress=function(e){document.getElementById('p').value=e.loaded*100/e.total};x.onload=function(){n++;nx()};x.send(f)}nx()}</script></body></html>")
                   return sb.toString()
@@ -1529,10 +2105,10 @@ jobs:
               private val SCREEN = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><body style='margin:0;background:#000'>" +
                   "<img src='mjpeg' style='width:100vw;height:100vh;object-fit:contain' onclick=\"var s=this.style;s.objectFit=(s.objectFit=='contain'?'cover':'contain')\"></body>"
           }
-          EOF_7
+          EOF_10
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/BrowserActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/BrowserActivity.kt' <<'EOF_8'
+          cat > 'app/src/main/java/com/example/castshare/BrowserActivity.kt' <<'EOF_11'
           package com.example.castshare
 
           import android.app.Activity
@@ -1725,10 +2301,10 @@ jobs:
               override fun onBackPressed() { if (wv.canGoBack()) wv.goBack() else super.onBackPressed() }
               override fun onDestroy() { if (priv) wipe(); wv.destroy(); super.onDestroy() }
           }
-          EOF_8
+          EOF_11
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/CastOptionsProvider.kt')
-          cat > 'app/src/main/java/com/example/castshare/CastOptionsProvider.kt' <<'EOF_9'
+          cat > 'app/src/main/java/com/example/castshare/CastOptionsProvider.kt' <<'EOF_12'
           package com.example.castshare
 
           import android.content.Context
@@ -1742,10 +2318,10 @@ jobs:
                   .setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
               override fun getAdditionalSessionProviders(c: Context): MutableList<SessionProvider>? = null
           }
-          EOF_9
+          EOF_12
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/CastService.kt')
-          cat > 'app/src/main/java/com/example/castshare/CastService.kt' <<'EOF_10'
+          cat > 'app/src/main/java/com/example/castshare/CastService.kt' <<'EOF_13'
           package com.example.castshare
 
           import android.app.*
@@ -1908,112 +2484,10 @@ jobs:
                   }
               }
           }
-          EOF_10
-
-          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Chunks.kt')
-          cat > 'app/src/main/java/com/example/castshare/Chunks.kt' <<'EOF_11'
-          package com.example.castshare
-
-          import android.app.Notification
-          import android.app.NotificationManager
-          import android.content.ContentValues
-          import android.content.Context
-          import android.provider.MediaStore
-          import java.io.DataInputStream
-          import java.io.DataOutputStream
-          import java.io.File
-          import java.io.FileInputStream
-          import java.io.RandomAccessFile
-          import java.nio.ByteBuffer
-          import java.util.BitSet
-          import java.util.concurrent.ConcurrentHashMap
-          import java.util.zip.CRC32
-
-          object Chunks {
-              class St(val id: String, val name: String, val size: Long, val chunk: Int, dir: File) {
-                  val n = ((size + chunk - 1) / chunk).toInt()
-                  val bits = BitSet(n)
-                  val part = File(dir, "$id.part")
-                  val meta = File(dir, "$id.meta")
-                  val raf = RandomAccessFile(part, "rw")
-                  private var since = 0
-
-                  init {
-                      if (meta.exists()) try { bits.or(BitSet.valueOf(meta.readBytes())) } catch (_: Exception) {}
-                      val have = raf.length()
-                      var i = bits.nextSetBit(0)
-                      while (i >= 0) {
-                          if (minOf(size, (i + 1).toLong() * chunk) > have) bits.clear(i)
-                          i = bits.nextSetBit(i + 1)
-                      }
-                      if (have != size) raf.setLength(size)
-                  }
-
-                  @Synchronized fun mark(i: Int) { bits.set(i); since++; if (since >= 16) { since = 0; save() } }
-                  @Synchronized fun save() { try { raf.channel.force(false); meta.writeBytes(bits.toByteArray()) } catch (_: Exception) {} }
-                  @Synchronized fun complete(): Boolean = bits.cardinality() == n
-                  @Synchronized fun snapshot(): ByteArray {
-                      val b = ByteArray((n + 7) / 8)
-                      val x = bits.toByteArray()
-                      System.arraycopy(x, 0, b, 0, minOf(x.size, b.size))
-                      return b
-                  }
-              }
-
-              private val map = ConcurrentHashMap<String, St>()
-
-              private fun dir(ctx: Context): File {
-                  val d = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "incoming")
-                  d.mkdirs(); return d
-              }
-
-              fun handle(type: Char, inp: DataInputStream, out: DataOutputStream, ctx: Context) {
-                  if (type == 'Q') {
-                      val id = inp.readUTF(); val name = inp.readUTF(); val size = inp.readLong(); val chunk = inp.readInt()
-                      val s = map.getOrPut(id) { St(id, name, size, chunk, dir(ctx)) }
-                      out.writeInt(s.n); out.write(s.snapshot()); out.flush()
-                  } else if (type == 'D') {
-                      val s = map[inp.readUTF()] ?: return
-                      while (true) {
-                          val idx = inp.readInt()
-                          if (idx < 0) return
-                          val len = inp.readInt(); val crc = inp.readInt()
-                          val d = ByteArray(len)
-                          inp.readFully(d)
-                          val c = CRC32(); c.update(d)
-                          var ok = idx < s.n && len.toLong() == minOf(s.chunk.toLong(), s.size - idx.toLong() * s.chunk) && c.value.toInt() == crc
-                          if (ok) {
-                              try { s.raf.channel.write(ByteBuffer.wrap(d), idx.toLong() * s.chunk); s.mark(idx) } catch (_: Exception) { ok = false }
-                          }
-                          out.writeByte(if (ok) 1 else 0); out.flush()
-                      }
-                  } else if (type == 'E') {
-                      val id = inp.readUTF()
-                      val s = map[id]
-                      if (s != null && s.complete()) { finish(s, ctx); map.remove(id); out.writeByte(1) } else out.writeByte(0)
-                      out.flush()
-                  }
-              }
-
-              private fun finish(s: St, ctx: Context) {
-                  s.save()
-                  val v = ContentValues().apply {
-                      put(MediaStore.Downloads.DISPLAY_NAME, s.name.replace(Regex("[/\\\\]"), "_"))
-                      put(MediaStore.Downloads.RELATIVE_PATH, "Download/CastShare")
-                  }
-                  val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
-                  ctx.contentResolver.openOutputStream(uri)!!.use { o -> FileInputStream(s.part).use { it.copyTo(o, 1 shl 20) } }
-                  try { s.raf.close() } catch (_: Exception) {}
-                  s.part.delete(); s.meta.delete()
-                  val nm = ctx.getSystemService(NotificationManager::class.java)
-                  nm.notify(s.id.hashCode(), Notification.Builder(ctx, "svc").setSmallIcon(android.R.drawable.stat_sys_download_done)
-                      .setContentTitle("Received").setContentText(s.name + " saved to Downloads/CastShare").build())
-              }
-          }
-          EOF_11
+          EOF_13
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Hub.kt')
-          cat > 'app/src/main/java/com/example/castshare/Hub.kt' <<'EOF_12'
+          cat > 'app/src/main/java/com/example/castshare/Hub.kt' <<'EOF_14'
           package com.example.castshare
 
           import android.app.*
@@ -2077,10 +2551,10 @@ jobs:
                   }
               }
           }
-          EOF_12
+          EOF_14
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/KeepService.kt')
-          cat > 'app/src/main/java/com/example/castshare/KeepService.kt' <<'EOF_13'
+          cat > 'app/src/main/java/com/example/castshare/KeepService.kt' <<'EOF_15'
           package com.example.castshare
 
           import android.app.*
@@ -2098,10 +2572,10 @@ jobs:
                   return START_NOT_STICKY
               }
           }
-          EOF_13
+          EOF_15
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/PlayerActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/PlayerActivity.kt' <<'EOF_14'
+          cat > 'app/src/main/java/com/example/castshare/PlayerActivity.kt' <<'EOF_16'
           package com.example.castshare
 
           import android.app.Activity
@@ -2257,7 +2731,7 @@ jobs:
               private fun http(m: String, u: String, key: String, token: String, body: String?): String {
                   val c = URL(u).openConnection() as HttpURLConnection
                   c.requestMethod = m
-                  c.setRequestProperty("Api-Key", key); c.setRequestProperty("User-Agent", "CastShare v4.0")
+                  c.setRequestProperty("Api-Key", key); c.setRequestProperty("User-Agent", "CastShare v5.0")
                   c.setRequestProperty("Accept", "application/json")
                   if (token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
                   if (body != null) {
@@ -2307,137 +2781,10 @@ jobs:
                   super.onDestroy()
               }
           }
-          EOF_14
-
-          mkdir -p $(dirname 'app/src/main/java/com/example/castshare/ReceiverService.kt')
-          cat > 'app/src/main/java/com/example/castshare/ReceiverService.kt' <<'EOF_15'
-          package com.example.castshare
-
-          import android.app.*
-          import android.content.ContentValues
-          import android.content.Context
-          import android.content.Intent
-          import android.content.pm.ServiceInfo
-          import android.net.wifi.WifiManager
-          import android.os.Build
-          import android.os.IBinder
-          import android.provider.MediaStore
-          import android.provider.Settings
-          import java.io.*
-          import java.net.*
-
-          class ReceiverService : Service() {
-              @Volatile private var running = false
-              private var tcp: ServerSocket? = null
-              private var udp: DatagramSocket? = null
-              private var lock: WifiManager.MulticastLock? = null
-              private var hp: WifiManager.WifiLock? = null
-              private var direct: Direct? = null
-
-              override fun onBind(i: Intent?): IBinder? = null
-
-              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
-                  if (i?.action == "STOP") { shutdown(); stopSelf(); return START_NOT_STICKY }
-                  if (!running) {
-                      running = true
-                      val nm = getSystemService(NotificationManager::class.java)
-                      nm.createNotificationChannel(NotificationChannel("svc", "Receiver", NotificationManager.IMPORTANCE_LOW))
-                      val n = Notification.Builder(this, "svc").setSmallIcon(android.R.drawable.stat_sys_download)
-                          .setContentTitle("CastShare is receiving").setContentText("Ready for screens and files").build()
-                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                      val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                      lock = wm.createMulticastLock("castshare").apply { setReferenceCounted(false); acquire() }
-                      hp = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "castshare:rx").apply { acquire() }
-                      direct = Direct(this, {}, {}).apply { start(); host() }
-                      Thread { udpLoop() }.start()
-                      Thread { tcpLoop() }.start()
-                  }
-                  return START_STICKY
-              }
-
-              override fun onDestroy() { shutdown() }
-
-              private fun shutdown() {
-                  running = false
-                  try { tcp?.close() } catch (_: Exception) {}
-                  try { udp?.close() } catch (_: Exception) {}
-                  try { if (lock?.isHeld == true) lock?.release() } catch (_: Exception) {}
-                  try { hp?.release() } catch (_: Exception) {}
-                  try { direct?.stopHost() } catch (_: Exception) {}
-                  try { direct?.stop() } catch (_: Exception) {}
-              }
-
-              private fun udpLoop() {
-                  try {
-                      val s = DatagramSocket(null).apply { reuseAddress = true; broadcast = true; bind(InetSocketAddress(45454)) }
-                      udp = s
-                      val name = Settings.Global.getString(contentResolver, "device_name") ?: Build.MODEL
-                      val buf = ByteArray(256)
-                      while (running) {
-                          val p = DatagramPacket(buf, buf.size)
-                          s.receive(p)
-                          if (String(p.data, 0, p.length) == "CASTSHARE?") {
-                              val r = "CASTSHARE!|$name".toByteArray()
-                              s.send(DatagramPacket(r, r.size, p.address, p.port))
-                          }
-                      }
-                  } catch (_: Exception) {}
-              }
-
-              private fun tcpLoop() {
-                  try {
-                      val s = ServerSocket().apply { reuseAddress = true; receiveBufferSize = 4 shl 20; bind(InetSocketAddress(45455)) }
-                      tcp = s
-                      while (running) {
-                          val c = s.accept()
-                          Thread { handle(c) }.start()
-                      }
-                  } catch (_: Exception) {}
-              }
-
-              private fun handle(c: Socket) {
-                  try {
-                      c.use {
-                          val inp = DataInputStream(BufferedInputStream(c.getInputStream(), 1 shl 20))
-                          val out = DataOutputStream(c.getOutputStream())
-                          val type = inp.readByte().toInt().toChar()
-                          if (type == 'Q' || type == 'D' || type == 'E') Chunks.handle(type, inp, out, this)
-                          else if (type == 'F') receiveFile(inp)
-                          else if (type == 'S') Hub.screen(inp, this)
-                          else if (type == 'V') {
-                              val url = inp.readUTF(); val title = inp.readUTF()
-                              val i = Intent(this, PlayerActivity::class.java).apply { putExtra("url", url); putExtra("title", title) }
-                              Hub.incoming(this, i, "Video: $title")
-                          }
-                      }
-                  } catch (_: Exception) {}
-              }
-
-              private fun receiveFile(inp: DataInputStream) {
-                  val name = inp.readUTF(); val size = inp.readLong()
-                  val v = ContentValues().apply {
-                      put(MediaStore.Downloads.DISPLAY_NAME, name)
-                      put(MediaStore.Downloads.RELATIVE_PATH, "Download/CastShare")
-                  }
-                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
-                  contentResolver.openOutputStream(uri)!!.use { o ->
-                      val buf = ByteArray(1 shl 20)
-                      var left = size
-                      while (left > 0) {
-                          val r = inp.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
-                          if (r < 0) break
-                          o.write(buf, 0, r); left -= r
-                      }
-                  }
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.notify(name.hashCode(), Notification.Builder(this, "svc").setSmallIcon(android.R.drawable.stat_sys_download_done)
-                      .setContentTitle("Received").setContentText("$name saved to Downloads/CastShare").build())
-              }
-          }
-          EOF_15
+          EOF_16
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/ServeService.kt')
-          cat > 'app/src/main/java/com/example/castshare/ServeService.kt' <<'EOF_16'
+          cat > 'app/src/main/java/com/example/castshare/ServeService.kt' <<'EOF_17'
           package com.example.castshare
 
           import android.app.*
@@ -2522,10 +2869,10 @@ jobs:
                   } catch (_: Exception) {}
               }
           }
-          EOF_16
+          EOF_17
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/TvActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/TvActivity.kt' <<'EOF_17'
+          cat > 'app/src/main/java/com/example/castshare/TvActivity.kt' <<'EOF_18'
           package com.example.castshare
 
           import android.content.Intent
@@ -2605,10 +2952,10 @@ jobs:
                   } catch (e: Exception) { status.text = "Cast failed: ${e.message}" }
               }
           }
-          EOF_17
+          EOF_18
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Vault.kt')
-          cat > 'app/src/main/java/com/example/castshare/Vault.kt' <<'EOF_18'
+          cat > 'app/src/main/java/com/example/castshare/Vault.kt' <<'EOF_19'
           package com.example.castshare
 
           import android.content.Context
@@ -2654,10 +3001,10 @@ jobs:
                   } catch (_: Exception) {}
               }
           }
-          EOF_18
+          EOF_19
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/ViewerActivity.kt')
-          cat > 'app/src/main/java/com/example/castshare/ViewerActivity.kt' <<'EOF_19'
+          cat > 'app/src/main/java/com/example/castshare/ViewerActivity.kt' <<'EOF_20'
           package com.example.castshare
 
           import android.app.Activity
@@ -2705,10 +3052,10 @@ jobs:
 
               override fun onDestroy() { Hub.onSize = null; Hub.onEnd = null; super.onDestroy() }
           }
-          EOF_19
+          EOF_20
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Web.kt')
-          cat > 'app/src/main/java/com/example/castshare/Web.kt' <<'EOF_20'
+          cat > 'app/src/main/java/com/example/castshare/Web.kt' <<'EOF_21'
           package com.example.castshare
 
           import android.net.Uri
@@ -2725,10 +3072,10 @@ jobs:
           }
 
           object Shared { @Volatile var peer: Peer? = null }
-          EOF_20
+          EOF_21
 
           mkdir -p $(dirname 'app/src/main/java/com/example/castshare/Xfer.kt')
-          cat > 'app/src/main/java/com/example/castshare/Xfer.kt' <<'EOF_21'
+          cat > 'app/src/main/java/com/example/castshare/Xfer.kt' <<'EOF_22'
           package com.example.castshare
 
           object Xfer {
@@ -2736,10 +3083,10 @@ jobs:
               @Volatile var text = "No active transfer"
               @Volatile var percent = 0
           }
-          EOF_21
+          EOF_22
 
           mkdir -p $(dirname 'app/src/main/res/drawable/ic_bg.xml')
-          cat > 'app/src/main/res/drawable/ic_bg.xml' <<'EOF_22'
+          cat > 'app/src/main/res/drawable/ic_bg.xml' <<'EOF_23'
           <vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
               <path android:pathData="M0,0h108v108h-108z">
@@ -2752,56 +3099,55 @@ jobs:
                   </aapt:attr>
               </path>
           </vector>
-          EOF_22
+          EOF_23
 
           mkdir -p $(dirname 'app/src/main/res/drawable/ic_fg.xml')
-          cat > 'app/src/main/res/drawable/ic_fg.xml' <<'EOF_23'
+          cat > 'app/src/main/res/drawable/ic_fg.xml' <<'EOF_24'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-              <!-- iOS-inspired concentric AirWave arcs + Share arrow -->
               <path android:fillColor="#33FFFFFF" android:pathData="M54,28c-14.36,0 -26,11.64 -26,26c0,6.8 2.62,13 6.9,17.64l3.54,-3.54C35.06,64.38 33,59.43 33,54c0,-11.6 9.4,-21 21,-21s21,9.4 21,21c0,5.43 -2.06,10.38 -5.44,14.1l3.54,3.54C77.38,67 80,60.8 80,54C80,39.64 68.36,28 54,28z"/>
               <path android:fillColor="#66FFFFFF" android:pathData="M54,37c-9.39,0 -17,7.61 -17,17c0,4.45 1.71,8.5 4.51,11.53l3.55,-3.55C43.16,59.88 42,57.08 42,54c0,-6.63 5.37,-12 12,-12s12,5.37 12,12c0,3.08 -1.16,5.88 -3.06,7.98l3.55,3.55C69.29,62.5 71,58.45 71,54C71,44.61 63.39,37 54,37z"/>
               <path android:fillColor="#FFFFFFFF" android:pathData="M54,43l-10,10h6.5v19h7V53H64L54,43z"/>
           </vector>
-          EOF_23
+          EOF_24
 
           mkdir -p $(dirname 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')
-          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'EOF_24'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'EOF_25'
           <?xml version="1.0" encoding="utf-8"?>
           <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
               <background android:drawable="@drawable/ic_bg"/>
               <foreground android:drawable="@drawable/ic_fg"/>
           </adaptive-icon>
-          EOF_24
+          EOF_25
 
           mkdir -p $(dirname 'app/src/main/res/xml/file_paths.xml')
-          cat > 'app/src/main/res/xml/file_paths.xml' <<'EOF_25'
+          cat > 'app/src/main/res/xml/file_paths.xml' <<'EOF_26'
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
               <cache-path name="share" path="share/"/>
           </paths>
-          EOF_25
+          EOF_26
 
           mkdir -p $(dirname 'build.gradle.kts')
-          cat > 'build.gradle.kts' <<'EOF_26'
+          cat > 'build.gradle.kts' <<'EOF_27'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF_26
-
-          mkdir -p $(dirname 'gradle.properties')
-          cat > 'gradle.properties' <<'EOF_27'
-          android.useAndroidX=true
           EOF_27
 
+          mkdir -p $(dirname 'gradle.properties')
+          cat > 'gradle.properties' <<'EOF_28'
+          android.useAndroidX=true
+          EOF_28
+
           mkdir -p $(dirname 'settings.gradle.kts')
-          cat > 'settings.gradle.kts' <<'EOF_28'
+          cat > 'settings.gradle.kts' <<'EOF_29'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           rootProject.name = "CastShare"
           include(":app")
-          EOF_28
+          EOF_29
 
           gradle assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk ../CastShare.apk
